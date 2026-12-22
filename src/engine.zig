@@ -34,9 +34,12 @@ pub const CompactionReport = struct {
     new_root_page_id: btree.PageId,
 };
 
+/// A buffered write of an uncommitted transaction during recovery. Keys and
+/// values point into the WAL buffer being replayed; nothing is copied until
+/// the B-Tree stores them on commit.
 const PendingOp = union(enum) {
-    put: struct { key: []u8, val: []u8 },
-    delete: struct { key: []u8 },
+    put: struct { key: []const u8, val: []const u8 },
+    delete: struct { key: []const u8 },
 };
 
 pub const BerylEngine = struct {
@@ -452,17 +455,16 @@ pub const BerylEngine = struct {
         var last_valid_offset: usize = 0;
 
         while (true) {
-            const maybe_rec = reader.next(arena_alloc) catch |err| {
-                // Stop replay at the exact offset of any torn/corrupted tail record
-                switch (err) {
-                    error.ChecksumMismatch,
-                    error.TruncatedRecord,
-                    error.InvalidMagic,
-                    error.UnknownRecordType,
-                    error.InvalidPayload,
-                    => break,
-                    else => return err,
-                }
+            // Stop replay at the exact offset of any torn/corrupted tail
+            // record. Borrowed decoding allocates nothing, so every error
+            // means a damaged frame.
+            const maybe_rec = reader.nextBorrowed() catch |err| switch (err) {
+                error.ChecksumMismatch,
+                error.TruncatedRecord,
+                error.InvalidMagic,
+                error.UnknownRecordType,
+                error.InvalidPayload,
+                => break,
             };
 
             if (maybe_rec) |rec| {
@@ -472,16 +474,13 @@ pub const BerylEngine = struct {
                         max_seen_tx_id = @max(max_seen_tx_id, p.tx_id);
                         const gop = try pending_by_tx.getOrPut(p.tx_id);
                         if (!gop.found_existing) gop.value_ptr.* = .empty;
-                        const k_copy = try arena_alloc.dupe(u8, p.key);
-                        const v_copy = try arena_alloc.dupe(u8, p.value);
-                        try gop.value_ptr.append(arena_alloc, .{ .put = .{ .key = k_copy, .val = v_copy } });
+                        try gop.value_ptr.append(arena_alloc, .{ .put = .{ .key = p.key, .val = p.value } });
                     },
                     .delete => |d| {
                         max_seen_tx_id = @max(max_seen_tx_id, d.tx_id);
                         const gop = try pending_by_tx.getOrPut(d.tx_id);
                         if (!gop.found_existing) gop.value_ptr.* = .empty;
-                        const k_copy = try arena_alloc.dupe(u8, d.key);
-                        try gop.value_ptr.append(arena_alloc, .{ .delete = .{ .key = k_copy } });
+                        try gop.value_ptr.append(arena_alloc, .{ .delete = .{ .key = d.key } });
                     },
                     .abort => |a| {
                         max_seen_tx_id = @max(max_seen_tx_id, a.tx_id);

@@ -249,40 +249,34 @@ pub const WalReader = struct {
         };
     }
 
-    pub fn next(self: *WalReader, arena: std.mem.Allocator) !?WalRecord {
+    /// Decodes the next record without allocating. Keys and values of `put`
+    /// and `delete` records are slices of the reader's input, valid as long
+    /// as that buffer is.
+    pub fn nextBorrowed(self: *WalReader) !?WalRecord {
         if (self.cursor >= self.data.len) return null;
 
         const frame = try decodeFrame(self.data, self.cursor);
         const payload = frame.payload;
 
+        // `decodeFrame` validated the payload layout, so these slices are in bounds.
         const rec: WalRecord = switch (frame.rec_type) {
             .put => blk: {
                 const klen: usize = std.mem.readInt(u16, payload[0..2], .little);
-                const k_slice = try arena.alloc(u8, klen);
-                errdefer arena.free(k_slice);
-                @memcpy(k_slice, payload[2 .. 2 + klen]);
-
                 const vlen: usize = std.mem.readInt(u32, payload[2 + klen ..][0..4], .little);
-                const v_slice = try arena.alloc(u8, vlen);
-                @memcpy(v_slice, payload[6 + klen .. 6 + klen + vlen]);
-
                 break :blk .{
                     .put = .{
                         .tx_id = frame.id_or_seq,
-                        .key = k_slice,
-                        .value = v_slice,
+                        .key = payload[2 .. 2 + klen],
+                        .value = payload[6 + klen .. 6 + klen + vlen],
                     },
                 };
             },
             .delete => blk: {
                 const klen: usize = std.mem.readInt(u16, payload[0..2], .little);
-                const k_slice = try arena.alloc(u8, klen);
-                @memcpy(k_slice, payload[2 .. 2 + klen]);
-
                 break :blk .{
                     .delete = .{
                         .tx_id = frame.id_or_seq,
-                        .key = k_slice,
+                        .key = payload[2 .. 2 + klen],
                     },
                 };
             },
@@ -307,6 +301,25 @@ pub const WalReader = struct {
         };
 
         self.cursor = frame.next_cursor;
+        return rec;
+    }
+
+    /// Like `nextBorrowed`, but copies keys and values into `arena` so the
+    /// record outlives the input buffer.
+    pub fn next(self: *WalReader, arena: std.mem.Allocator) !?WalRecord {
+        const saved = self.cursor;
+        var rec = (try self.nextBorrowed()) orelse return null;
+        errdefer self.cursor = saved;
+        switch (rec) {
+            .put => |*p| {
+                const k = try arena.dupe(u8, p.key);
+                errdefer arena.free(k);
+                p.value = try arena.dupe(u8, p.value);
+                p.key = k;
+            },
+            .delete => |*d| d.key = try arena.dupe(u8, d.key),
+            else => {},
+        }
         return rec;
     }
 };
@@ -455,4 +468,78 @@ test "WAL detects bit-flips, truncation, and overflowing payload headers" {
     var reader = WalReader.init(&crafted);
     try std.testing.expectError(error.TruncatedRecord, reader.next(std.testing.allocator));
     try std.testing.expectEqual(@as(usize, 0), reader.cursor);
+}
+
+test "nextBorrowed returns slices of the input; next returns equal copies" {
+    const gpa = std.testing.allocator;
+    var writer = WalWriter.init(gpa);
+    defer writer.deinit();
+    try writer.appendRecord(.{ .put = .{ .tx_id = 7, .key = "k1", .value = "value-one" } });
+    try writer.appendRecord(.{ .put = .{ .tx_id = 7, .key = "", .value = "" } });
+    try writer.appendRecord(.{ .delete = .{ .tx_id = 7, .key = "k1" } });
+    try writer.appendRecord(.{ .commit = .{ .tx_id = 7, .root_page_id = 3, .generation = 9 } });
+    const data = writer.writtenBytes();
+    const lo = @intFromPtr(data.ptr);
+    const hi = lo + data.len;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var borrowed = WalReader.init(data);
+    var copied = WalReader.init(data);
+    var n: usize = 0;
+    while (try borrowed.nextBorrowed()) |b| : (n += 1) {
+        const c = (try copied.next(arena.allocator())).?;
+        try std.testing.expectEqual(borrowed.cursor, copied.cursor);
+        switch (b) {
+            .put => |p| {
+                try std.testing.expectEqualStrings(p.key, c.put.key);
+                try std.testing.expectEqualStrings(p.value, c.put.value);
+                try std.testing.expectEqual(p.tx_id, c.put.tx_id);
+                if (p.key.len > 0) {
+                    try std.testing.expect(@intFromPtr(p.key.ptr) >= lo and @intFromPtr(p.key.ptr) < hi);
+                    try std.testing.expect(@intFromPtr(c.put.key.ptr) < lo or @intFromPtr(c.put.key.ptr) >= hi);
+                }
+                if (p.value.len > 0) try std.testing.expect(@intFromPtr(p.value.ptr) >= lo and @intFromPtr(p.value.ptr) + p.value.len <= hi);
+            },
+            .delete => |d| try std.testing.expectEqualStrings(d.key, c.delete.key),
+            .commit => |cm| try std.testing.expectEqual(cm.generation, c.commit.generation),
+            else => return error.UnexpectedRecord,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), n);
+    try std.testing.expectEqual(@as(?WalRecord, null), try copied.next(arena.allocator()));
+
+    // A torn tail is reported the same way by both, and the cursor stays put.
+    var torn = WalReader.init(data[0 .. data.len - 1]);
+    for (0..3) |_| _ = try torn.nextBorrowed();
+    const before = torn.cursor;
+    try std.testing.expectError(error.TruncatedRecord, torn.nextBorrowed());
+    try std.testing.expectEqual(before, torn.cursor);
+}
+
+test "recovery replays borrowed keys and values after the source buffer is gone" {
+    const gpa = std.testing.allocator;
+    const engine = @import("engine.zig");
+    var eng = try engine.BerylEngine.init(gpa);
+    defer eng.deinit();
+    _ = try eng.beginTransaction();
+    try eng.put("alpha", "one");
+    try eng.put("beta", "two");
+    _ = try eng.commit();
+    _ = try eng.beginTransaction();
+    _ = try eng.delete("alpha");
+    try eng.put("gamma", "three");
+    _ = try eng.commit();
+
+    const copy = try gpa.dupe(u8, eng.getWalBytes());
+    var recovered = try engine.BerylEngine.recoverFromWal(gpa, copy);
+    defer recovered.deinit();
+    // Scribble over and free the input: the tree must own its data.
+    @memset(copy, 0xAA);
+    gpa.free(copy);
+    try std.testing.expect((try recovered.get("alpha")) == null);
+    const b = (try recovered.get("beta")).?;
+    try std.testing.expectEqualStrings("two", b.getValue());
+    const g = (try recovered.get("gamma")).?;
+    try std.testing.expectEqualStrings("three", g.getValue());
 }

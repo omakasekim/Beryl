@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.4.0 - 2026-12-22
+
+### Changed
+- WAL recovery no longer copies keys and values. `WalReader.next` copied each key and value into the recovery arena and `recoverFromWal` then duplicated both again for the pending-transaction list; recovery now reads records with the new `WalReader.nextBorrowed`, whose keys and values are slices of the WAL buffer, and the B-Tree copies them once into pages on commit. Recovery scratch memory drops by two copies of every key and value. Decoding a 4.7 MB WAL (20,000 puts with 192-byte values): 4.1-4.8 ms -> 2.4-2.9 ms. Whole recovery is dominated by the B-Tree replay and is unchanged within noise (370-440 ms both, ReleaseFast, Apple Silicon, heavily loaded machine).
+- `WalReader.next(arena)` keeps its signature and copies each key and value once instead of allocating then copying.
+
+### Added
+- `WalReader.nextBorrowed()`: allocation-free record decoding.
+- Tests: borrowed slices point into the input while `next` returns equal copies, torn-tail handling for both, and recovery that stays correct after the source buffer is overwritten and freed.
+
 ## 0.3.0 - 2026-12-22
 
 ### Changed
