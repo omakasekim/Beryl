@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.3.0 - 2026-12-22
+
+### Changed
+- Transaction-local page reuse: pages allocated by the open transaction were copied again on every later write in the same transaction; they are now rewritten in place (`CowBTree.beginMutableScope`/`endMutableScope`, opened by `beginTransaction` and WAL replay, closed by commit/rollback). Committed snapshots stay immutable. `bench 20000`: 139,698 -> 5,083 pages allocated, peak RSS 2.98 GB -> 142 MB.
+- Every put/delete now reserves its worst-case page budget up front, so a structural mutation can no longer fail half way with OutOfMemory and leave the in-flight tree inconsistent.
+- `get` searches a validated zero-copy `PageView` of each page instead of deserializing up to 17 fixed-size `KeyValue`s per level; `KeyValue.init` zeroes only the unused tail.
+- CRC32 for pages and WAL frames switched from the byte-at-a-time `std.hash.Crc32` to a slicing-by-8 implementation with identical output (on-disk format unchanged). 1 KB: 1.85 us -> 0.36 us.
+- Throughput (`bench 20000`, ReleaseFast): put 66k -> 246k ops/s, get 206k -> 1.25M ops/s, WAL recovery 308 -> 77 ms, delete 30k -> 138k ops/s.
+
+### Added
+- Tests: randomized multi-transaction test checking every committed snapshot stays byte-for-byte readable while pages are reused, a page-budget test for bulk transactions, and CRC32 equivalence against `std.hash.Crc32` for every length 0-1024 and split point.
+
 ## 0.2.0 - 2026-11-20
 
 ### Added

@@ -6,12 +6,26 @@ A high-performance embedded key-value storage engine built on an immutable Copy-
 
 ## Architecture
 
-- Purely Persistent CoW B-Tree: Every insert, update, and rebalancing delete creates new versioned 4096-byte pages with binary-search lookup and byte-budget-aware splitting. Historical root snapshots remain immutable and lock-free readable.
+- Persistent CoW B-Tree: Every insert, update, and rebalancing delete copies the pages it touches into new versioned 4096-byte pages with binary-search lookup and byte-budget-aware splitting. Pages created inside the still-open transaction are not reachable from any snapshot, so later writes in the same transaction rewrite them in place instead of copying again. Committed snapshot roots remain immutable and lock-free readable.
+- Zero-Copy Point Lookups: `get` binary-searches a validated view of each serialized page (same bounds and CRC32 checks as full deserialization) instead of materializing the node; CRC32 uses a slicing-by-8 table, bit-identical to `std.hash.Crc32`.
 - Ordered Range & Prefix Scans: Supports lexicographical range queries (`[start, end)` / `[start, end]`) with optional limits and prefix scans over live state or any historical snapshot root.
 - Deterministic WAL Journal: Mutations (`put`, `delete`), transaction boundaries (`commit`, `abort`), and `checkpoint` markers are framed with length prefixes and CRC32 checksums covering header and payload.
 - Crash-Consistent Recovery & Integrity Verification: `recoverFromWal` groups operations by transaction ID, replays committed writes and deletes, discards aborted or partial in-flight transactions, and strips torn tail records. `verify` validates both WAL CRC32 framing and B-Tree ordering, balance, height, and page-header checksum invariants.
 - Live Compaction & Snapshot GC: `compact` and `compactWithPinnedSnapshots` reclaim unreachable CoW pages while preserving shared subtrees across pinned snapshots, and rewrite the WAL to a minimal live checkpoint.
 - Atomic File Persistence & C-ABI Library: Persists WAL files via `fsync` + atomic rename and exposes a C-ABI shared library (`libberyl`) for embedding in C, Rust, Python, and Go.
+
+## Performance
+
+`beryl bench 20000` (ReleaseFast, Apple Silicon, median of 3 runs; 100 puts per transaction):
+
+| Phase | 0.2.0 | 0.3.0 |
+|---|---|---|
+| Put | 66k ops/s | 246k ops/s |
+| Get | 206k ops/s | 1.25M ops/s |
+| WAL recovery (1.35 MB) | 308 ms | 77 ms |
+| Delete | 30k ops/s | 138k ops/s |
+| Pages allocated before compaction | 139,698 | 5,083 |
+| Peak RSS | 2.98 GB | 142 MB |
 
 ## Data Model & Page Layout
 

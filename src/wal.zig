@@ -1,4 +1,5 @@
 const std = @import("std");
+const Crc32 = @import("crc32.zig").Crc32;
 
 pub const RecordType = enum(u8) {
     put = 1,
@@ -143,7 +144,7 @@ pub const WalWriter = struct {
         }
 
         // Trailer CRC32 over header + payload
-        const crc = std.hash.Crc32.hash(frame[0 .. HEADER_SIZE + payload_len_usize]);
+        const crc = Crc32.hash(frame[0 .. HEADER_SIZE + payload_len_usize]);
         std.mem.writeInt(u32, frame[HEADER_SIZE + payload_len_usize ..][0..4], crc, .little);
     }
 };
@@ -195,7 +196,7 @@ fn decodeFrame(data: []const u8, start_idx: usize) !RawFrame {
     const crc_end = pos;
     pos += TRAILER_SIZE;
 
-    const expected_crc = std.hash.Crc32.hash(data[start_idx..crc_end]);
+    const expected_crc = Crc32.hash(data[start_idx..crc_end]);
     if (recorded_crc != expected_crc) {
         return error.ChecksumMismatch;
     }

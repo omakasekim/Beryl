@@ -3,8 +3,9 @@ const builtin = @import("builtin");
 pub const wal = @import("wal.zig");
 pub const btree = @import("btree.zig");
 pub const engine = @import("engine.zig");
+pub const crc32 = @import("crc32.zig");
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const DEFAULT_DB_PATH = "beryl.wal";
 
 fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {

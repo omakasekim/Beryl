@@ -83,6 +83,9 @@ pub const BerylEngine = struct {
         if (self.tx_in_progress) return error.TransactionAlreadyActive;
         self.tx_in_progress = true;
         self.tx_dirty = false;
+        // Pages allocated by this transaction are invisible to every snapshot
+        // until commit, so repeated writes may reuse them in place.
+        self.tree.beginMutableScope();
         return self.active_tx_id;
     }
 
@@ -98,6 +101,7 @@ pub const BerylEngine = struct {
         errdefer if (started_implicitly) {
             self.tx_in_progress = false;
             self.tx_dirty = false;
+            self.tree.endMutableScope();
         };
 
         const wal_mark = self.wal_writer.buffer.items.len;
@@ -132,6 +136,7 @@ pub const BerylEngine = struct {
         errdefer if (started_implicitly) {
             self.tx_in_progress = false;
             self.tx_dirty = false;
+            self.tree.endMutableScope();
         };
 
         const wal_mark = self.wal_writer.buffer.items.len;
@@ -225,6 +230,7 @@ pub const BerylEngine = struct {
             .generation = gen,
         });
 
+        self.tree.endMutableScope();
         self.committed_root = new_root;
         self.active_tx_id += 1;
         self.tx_in_progress = false;
@@ -234,6 +240,7 @@ pub const BerylEngine = struct {
 
     pub fn rollback(self: *BerylEngine) void {
         if (!self.tx_in_progress) return;
+        self.tree.endMutableScope();
         self.tree.root_id = self.committed_root;
         if (self.tx_dirty) {
             // Record explicit abort and advance tx_id so aborted ops can never
@@ -483,6 +490,8 @@ pub const BerylEngine = struct {
                     .commit => |c| {
                         max_seen_tx_id = @max(max_seen_tx_id, c.tx_id);
                         if (pending_by_tx.fetchRemove(c.tx_id)) |entry| {
+                            engine.tree.beginMutableScope();
+                            defer engine.tree.endMutableScope();
                             for (entry.value.items) |op| {
                                 switch (op) {
                                     .put => |p| _ = try engine.tree.put(p.key, p.val),
@@ -770,4 +779,99 @@ test "BerylEngine input validation does not pollute WAL or active transaction" {
     try std.testing.expectError(error.KeyValueTooLarge, eng.delete(&oversized_key));
     try std.testing.expect(!eng.tx_in_progress);
     try std.testing.expectEqual(@as(usize, 0), eng.getWalBytes().len);
+}
+
+test "BerylEngine in-place transaction pages never leak into committed snapshots" {
+    const gpa = std.testing.allocator;
+    var engine = try BerylEngine.init(gpa);
+    defer engine.deinit();
+
+    // Model of the live committed state plus a frozen copy per snapshot.
+    var model = std.AutoHashMap(u16, u32).init(gpa);
+    defer model.deinit();
+    var frozen: std.ArrayList(struct { root: btree.PageId, state: std.AutoHashMap(u16, u32) }) = .empty;
+    defer {
+        for (frozen.items) |*f| f.state.deinit();
+        frozen.deinit(gpa);
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x5EED_2026_1222);
+    const rng = prng.random();
+    var kbuf: [16]u8 = undefined;
+    var vbuf: [32]u8 = undefined;
+
+    for (0..60) |tx| {
+        var working = try model.clone();
+        defer working.deinit();
+
+        _ = try engine.beginTransaction();
+        const ops = 1 + rng.uintLessThan(usize, 80);
+        for (0..ops) |_| {
+            const k: u16 = rng.uintLessThan(u16, 300);
+            const key = std.fmt.bufPrint(&kbuf, "k{d:0>5}", .{k}) catch unreachable;
+            if (rng.uintLessThan(u8, 100) < 65) {
+                const v: u32 = rng.int(u32);
+                const val = std.fmt.bufPrint(&vbuf, "v{d}", .{v}) catch unreachable;
+                try engine.put(key, val);
+                try working.put(k, v);
+            } else {
+                const deleted = try engine.delete(key);
+                try std.testing.expectEqual(working.remove(k), deleted);
+            }
+        }
+        // The in-flight tree must stay structurally valid while pages are reused.
+        _ = try engine.tree.verify(engine.tree.root_id);
+
+        if (tx % 5 == 4) {
+            engine.rollback();
+        } else {
+            const root = try engine.commit();
+            model.deinit();
+            model = try working.clone();
+            try frozen.append(gpa, .{ .root = root, .state = try working.clone() });
+        }
+
+        // Every earlier snapshot must still read back exactly as frozen.
+        for (frozen.items) |f| {
+            const st = try engine.tree.verify(f.root);
+            try std.testing.expectEqual(@as(usize, f.state.count()), st.key_count);
+            var it = f.state.iterator();
+            while (it.next()) |e| {
+                const key = std.fmt.bufPrint(&kbuf, "k{d:0>5}", .{e.key_ptr.*}) catch unreachable;
+                const want = std.fmt.bufPrint(&vbuf, "v{d}", .{e.value_ptr.*}) catch unreachable;
+                const got = (try engine.getAtSnapshot(f.root, key)).?;
+                try std.testing.expectEqualStrings(want, got.getValue());
+            }
+        }
+    }
+
+    // Recovery replays the same history and lands on the same live state.
+    var recovered = try BerylEngine.recoverFromWal(gpa, engine.getWalBytes());
+    defer recovered.deinit();
+    try std.testing.expectEqual(try engine.count(), try recovered.count());
+    var it = model.iterator();
+    while (it.next()) |e| {
+        const key = std.fmt.bufPrint(&kbuf, "k{d:0>5}", .{e.key_ptr.*}) catch unreachable;
+        const want = std.fmt.bufPrint(&vbuf, "v{d}", .{e.value_ptr.*}) catch unreachable;
+        try std.testing.expectEqualStrings(want, (try recovered.get(key)).?.getValue());
+    }
+}
+
+test "BerylEngine bulk transaction reuses its own pages instead of copying per write" {
+    var engine = try BerylEngine.init(std.testing.allocator);
+    defer engine.deinit();
+
+    var kbuf: [32]u8 = undefined;
+    _ = try engine.beginTransaction();
+    for (0..2000) |i| {
+        const k = std.fmt.bufPrint(&kbuf, "key_{d:0>6}", .{i}) catch unreachable;
+        try engine.put(k, "value");
+    }
+    _ = try engine.commit();
+
+    const st = try engine.stats();
+    // Pure copy-on-write would allocate a full root-to-leaf path per put
+    // (over 6000 pages here); in-place reuse only leaves split remnants.
+    try std.testing.expect(st.tree.total_allocated_pages <= 2 * st.tree.reachable_pages + 1);
+    _ = try engine.verify();
 }

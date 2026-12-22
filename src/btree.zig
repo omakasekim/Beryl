@@ -1,4 +1,5 @@
 const std = @import("std");
+const Crc32 = @import("crc32.zig").Crc32;
 
 pub const PAGE_SIZE: usize = 4096;
 pub const BTREE_MAGIC: u32 = 0x42455254; // "BERT"
@@ -56,10 +57,10 @@ pub const KeyValue = struct {
             .val = undefined,
             .val_len = @as(u16, @intCast(v.len)),
         };
-        @memset(&kv.key, 0);
-        @memset(&kv.val, 0);
         @memcpy(kv.key[0..k.len], k);
+        @memset(kv.key[k.len..], 0);
         @memcpy(kv.val[0..v.len], v);
+        @memset(kv.val[v.len..], 0);
         return kv;
     }
 
@@ -144,7 +145,7 @@ pub const BTreeNode = struct {
         }
 
         // Cover header (with zeroed checksum field) + serialized payload
-        const crc = std.hash.Crc32.hash(out_page[0..offset]);
+        const crc = Crc32.hash(out_page[0..offset]);
         header.checksum = crc;
         @memcpy(out_page[0..@sizeOf(PageHeader)], std.mem.asBytes(&header));
     }
@@ -154,53 +155,96 @@ pub const BTreeNode = struct {
     }
 
     pub fn deserialize(in_page: *const [PAGE_SIZE]u8) !BTreeNode {
+        const view = try PageView.parse(in_page);
+
+        var node = BTreeNode{
+            .page_id = view.page_id,
+            .generation = view.generation,
+            .is_leaf = view.is_leaf,
+            .num_keys = view.num_keys,
+            .items = undefined,
+            .children = undefined,
+        };
+        @memset(&node.children, INVALID_PAGE);
+
+        for (0..view.num_keys) |i| {
+            node.items[i] = try KeyValue.init(view.key(i), view.value(i));
+        }
+        if (!view.is_leaf) {
+            for (0..@as(usize, view.num_keys) + 1) |i| {
+                node.children[i] = view.child(i);
+            }
+        }
+        return node;
+    }
+};
+
+/// A validated, zero-copy view of a serialized page. `parse` performs every
+/// bounds and CRC32 check `BTreeNode.deserialize` does, but records offsets
+/// instead of copying up to 17 fixed-size `KeyValue`s, so point lookups can
+/// binary-search a page without materializing it.
+pub const PageView = struct {
+    page: *const [PAGE_SIZE]u8,
+    page_id: PageId,
+    generation: u64,
+    is_leaf: bool,
+    num_keys: u16,
+    key_off: [MAX_KEYS]u16,
+    key_len: [MAX_KEYS]u8,
+    val_off: [MAX_KEYS]u16,
+    val_len: [MAX_KEYS]u8,
+    children_off: u16,
+
+    pub fn parse(in_page: *const [PAGE_SIZE]u8) !PageView {
         var header: PageHeader = undefined;
         @memcpy(std.mem.asBytes(&header), in_page[0..@sizeOf(PageHeader)]);
         if (header.magic != BTREE_MAGIC) return error.InvalidBTreeMagic;
         if (header.is_leaf > 1) return error.PageCorrupted;
         if (header.num_keys > MAX_KEYS) return error.PageCorrupted;
 
-        var node = BTreeNode{
+        var view = PageView{
+            .page = in_page,
             .page_id = header.page_id,
             .generation = header.generation,
             .is_leaf = (header.is_leaf != 0),
             .num_keys = header.num_keys,
-            .items = undefined,
-            .children = undefined,
+            .key_off = undefined,
+            .key_len = undefined,
+            .val_off = undefined,
+            .val_len = undefined,
+            .children_off = 0,
         };
-        @memset(&node.children, INVALID_PAGE);
 
         var offset: usize = @sizeOf(PageHeader);
-        for (0..node.num_keys) |i| {
+        for (0..view.num_keys) |i| {
             if (offset + 2 > PAGE_SIZE) return error.PageCorrupted;
             const klen = std.mem.readInt(u16, in_page[offset..][0..2], .little);
             offset += 2;
             if (klen > MAX_KEY_LEN or offset + klen > PAGE_SIZE) return error.PageCorrupted;
-            const key_bytes = in_page[offset .. offset + klen];
+            view.key_off[i] = @intCast(offset);
+            view.key_len[i] = @intCast(klen);
             offset += klen;
 
             if (offset + 2 > PAGE_SIZE) return error.PageCorrupted;
             const vlen = std.mem.readInt(u16, in_page[offset..][0..2], .little);
             offset += 2;
             if (vlen > MAX_VAL_LEN or offset + vlen > PAGE_SIZE) return error.PageCorrupted;
-            const val_bytes = in_page[offset .. offset + vlen];
+            view.val_off[i] = @intCast(offset);
+            view.val_len[i] = @intCast(vlen);
             offset += vlen;
-
-            node.items[i] = try KeyValue.init(key_bytes, val_bytes);
         }
 
-        if (!node.is_leaf) {
-            for (0..node.num_keys + 1) |i| {
-                if (offset + 4 > PAGE_SIZE) return error.PageCorrupted;
-                node.children[i] = std.mem.readInt(u32, in_page[offset..][0..4], .little);
-                offset += 4;
-            }
+        if (!view.is_leaf) {
+            const children_bytes = (@as(usize, view.num_keys) + 1) * 4;
+            if (offset + children_bytes > PAGE_SIZE) return error.PageCorrupted;
+            view.children_off = @intCast(offset);
+            offset += children_bytes;
         }
 
         // Recompute CRC32 over header (with zeroed checksum slot) + payload
         const checksum_offset = @offsetOf(PageHeader, "checksum");
         const zero_crc = [4]u8{ 0, 0, 0, 0 };
-        var hasher = std.hash.Crc32.init();
+        var hasher = Crc32.init();
         hasher.update(in_page[0..checksum_offset]);
         hasher.update(&zero_crc);
         hasher.update(in_page[@sizeOf(PageHeader)..offset]);
@@ -208,7 +252,34 @@ pub const BTreeNode = struct {
             return error.ChecksumMismatch;
         }
 
-        return node;
+        return view;
+    }
+
+    pub fn key(self: *const PageView, i: usize) []const u8 {
+        return self.page[self.key_off[i]..][0..self.key_len[i]];
+    }
+
+    pub fn value(self: *const PageView, i: usize) []const u8 {
+        return self.page[self.val_off[i]..][0..self.val_len[i]];
+    }
+
+    pub fn child(self: *const PageView, i: usize) PageId {
+        return std.mem.readInt(u32, self.page[self.children_off + i * 4 ..][0..4], .little);
+    }
+
+    /// Index of the first key >= `needle`.
+    pub fn lowerBound(self: *const PageView, needle: []const u8) usize {
+        var lo: usize = 0;
+        var hi: usize = self.num_keys;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (std.mem.order(u8, self.key(mid), needle) == .lt) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
     }
 };
 
@@ -241,6 +312,12 @@ pub const PageStore = struct {
         try self.pages.append(self.allocator, zero_page);
         self.next_page_id += 1;
         return pid;
+    }
+
+    /// Ensures the next `n` page allocations cannot fail.
+    pub fn reserve(self: *PageStore, n: usize) !void {
+        if (@as(usize, self.next_page_id) + n >= std.math.maxInt(PageId)) return error.PageIdExhausted;
+        try self.pages.ensureUnusedCapacity(self.allocator, n);
     }
 
     pub fn getPage(self: *PageStore, pid: PageId) !*[PAGE_SIZE]u8 {
@@ -317,10 +394,23 @@ pub const TreeStats = struct {
     avg_fill_factor: f64,
 };
 
+/// Sentinel for `CowBTree.mutable_floor`: no page may be rewritten in place.
+pub const NO_MUTABLE_FLOOR: PageId = std.math.maxInt(PageId);
+
+/// Upper bound on pages a single put/delete can allocate (path copies, sibling
+/// copies during rebalancing, splits and a new root), reserved up front so the
+/// structural mutation itself cannot fail half way with OutOfMemory.
+const MAX_PAGES_PER_MUTATION: usize = 256;
+
 pub const CowBTree = struct {
     store: *PageStore,
     root_id: PageId,
     generation: u64,
+    /// Pages with an id >= this floor were allocated by the current, not yet
+    /// committed, transaction and are not reachable from any snapshot root, so
+    /// they are rewritten in place instead of being copied again. The default
+    /// keeps every page immutable (pure copy-on-write).
+    mutable_floor: PageId = NO_MUTABLE_FLOOR,
 
     pub fn init(store: *PageStore) !CowBTree {
         const root_id = try store.allocatePage();
@@ -342,6 +432,28 @@ pub const CowBTree = struct {
         };
     }
 
+    /// Opens a mutable scope: pages allocated from now on may be rewritten in
+    /// place until `endMutableScope` is called. Callers must not publish any
+    /// root created inside the scope as a snapshot before ending it.
+    pub fn beginMutableScope(self: *CowBTree) void {
+        self.mutable_floor = self.store.next_page_id;
+    }
+
+    pub fn endMutableScope(self: *CowBTree) void {
+        self.mutable_floor = NO_MUTABLE_FLOOR;
+    }
+
+    /// Returns the page id a copy-on-write rewrite of `pid` should use: `pid`
+    /// itself when it is private to the open mutable scope, else a fresh page.
+    fn cowPage(self: *CowBTree, pid: PageId) !PageId {
+        if (pid >= self.mutable_floor) return pid;
+        return try self.store.allocatePage();
+    }
+
+    fn reserveForMutation(self: *CowBTree) !void {
+        try self.store.reserve(MAX_PAGES_PER_MUTATION);
+    }
+
     fn lowerBound(node: *const BTreeNode, key: []const u8) usize {
         var lo: usize = 0;
         var hi: usize = node.num_keys;
@@ -359,18 +471,18 @@ pub const CowBTree = struct {
     pub fn get(self: *const CowBTree, root_id: PageId, key: []const u8) !?KeyValue {
         var current_pid = root_id;
         while (current_pid != INVALID_PAGE) {
-            const node = try self.store.readNode(current_pid);
-            const i = lowerBound(&node, key);
+            const view = try PageView.parse(try self.store.getPageConst(current_pid));
+            const i = view.lowerBound(key);
 
-            if (i < node.num_keys and std.mem.order(u8, key, node.items[i].getKey()) == .eq) {
-                return node.items[i];
+            if (i < view.num_keys and std.mem.eql(u8, key, view.key(i))) {
+                return try KeyValue.init(view.key(i), view.value(i));
             }
 
-            if (node.is_leaf) {
+            if (view.is_leaf) {
                 return null;
             }
 
-            current_pid = node.children[i];
+            current_pid = view.child(i);
         }
         return null;
     }
@@ -387,6 +499,7 @@ pub const CowBTree = struct {
 
     pub fn put(self: *CowBTree, key: []const u8, value: []const u8) !PageId {
         const kv = try KeyValue.init(key, value);
+        try self.reserveForMutation();
         const next_gen = self.generation + 1;
         const prev_gen = self.generation;
         self.generation = next_gen;
@@ -481,7 +594,7 @@ pub const CowBTree = struct {
         var new_node = old_node;
         new_node.generation = self.generation;
 
-        const new_pid = try self.store.allocatePage();
+        const new_pid = try self.cowPage(pid);
         new_node.page_id = new_pid;
 
         const i = lowerBound(&new_node, kv.getKey());
@@ -561,6 +674,7 @@ pub const CowBTree = struct {
         if ((try self.get(self.root_id, key)) == null) {
             return .{ .root_id = self.root_id, .deleted = false };
         }
+        try self.reserveForMutation();
 
         const prev_gen = self.generation;
         self.generation = prev_gen + 1;
@@ -602,7 +716,7 @@ pub const CowBTree = struct {
                 return .{ .new_page_id = pid, .deleted = false, .underflow = false };
             }
 
-            const new_pid = try self.store.allocatePage();
+            const new_pid = try self.cowPage(pid);
             var new_node = old_node;
             new_node.page_id = new_pid;
             new_node.generation = self.generation;
@@ -625,7 +739,7 @@ pub const CowBTree = struct {
             // Key resides in this internal node: replace with in-order predecessor from children[i]
             const ext = try self.extractMax(old_node.children[i]);
 
-            const new_pid = try self.store.allocatePage();
+            const new_pid = try self.cowPage(pid);
             var new_node = old_node;
             new_node.page_id = new_pid;
             new_node.generation = self.generation;
@@ -647,7 +761,7 @@ pub const CowBTree = struct {
             return .{ .new_page_id = pid, .deleted = false, .underflow = false };
         }
 
-        const new_pid = try self.store.allocatePage();
+        const new_pid = try self.cowPage(pid);
         var new_node = old_node;
         new_node.page_id = new_pid;
         new_node.generation = self.generation;
@@ -682,7 +796,7 @@ pub const CowBTree = struct {
 
     fn extractMax(self: *CowBTree, pid: PageId) !ExtractMaxResult {
         const old_node = try self.store.readNode(pid);
-        const new_pid = try self.store.allocatePage();
+        const new_pid = try self.cowPage(pid);
         var new_node = old_node;
         new_node.page_id = new_pid;
         new_node.generation = self.generation;
@@ -734,11 +848,11 @@ pub const CowBTree = struct {
         if (idx > 0) {
             var left = try self.store.readNode(parent.children[idx - 1]);
             if (left.num_keys > MIN_KEYS) {
-                const new_left_pid = try self.store.allocatePage();
+                const new_left_pid = try self.cowPage(parent.children[idx - 1]);
                 left.page_id = new_left_pid;
                 left.generation = self.generation;
 
-                const new_child_pid = try self.store.allocatePage();
+                const new_child_pid = try self.cowPage(parent.children[idx]);
                 child.page_id = new_child_pid;
                 child.generation = self.generation;
 
@@ -773,11 +887,11 @@ pub const CowBTree = struct {
         if (idx < parent.num_keys) {
             var right = try self.store.readNode(parent.children[idx + 1]);
             if (right.num_keys > MIN_KEYS) {
-                const new_right_pid = try self.store.allocatePage();
+                const new_right_pid = try self.cowPage(parent.children[idx + 1]);
                 right.page_id = new_right_pid;
                 right.generation = self.generation;
 
-                const new_child_pid = try self.store.allocatePage();
+                const new_child_pid = try self.cowPage(parent.children[idx]);
                 child.page_id = new_child_pid;
                 child.generation = self.generation;
 
@@ -809,7 +923,7 @@ pub const CowBTree = struct {
         // Merge with left or right sibling
         if (idx > 0) {
             var merged = try self.store.readNode(parent.children[idx - 1]);
-            const merged_pid = try self.store.allocatePage();
+            const merged_pid = try self.cowPage(parent.children[idx - 1]);
             merged.page_id = merged_pid;
             merged.generation = self.generation;
 
@@ -835,7 +949,7 @@ pub const CowBTree = struct {
             parent.num_keys -= 1;
         } else {
             const right = try self.store.readNode(parent.children[1]);
-            const merged_pid = try self.store.allocatePage();
+            const merged_pid = try self.cowPage(parent.children[0]);
             child.page_id = merged_pid;
             child.generation = self.generation;
 
