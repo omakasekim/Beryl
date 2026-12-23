@@ -324,6 +324,30 @@ pub const WalReader = struct {
     }
 };
 
+/// Whether `data` is empty or starts with the record magic (or a prefix of it).
+pub fn beginsLikeWal(data: []const u8) bool {
+    var magic: [4]u8 = undefined;
+    std.mem.writeInt(u32, &magic, WAL_MAGIC, .little);
+    const n = @min(data.len, magic.len);
+    return std.mem.eql(u8, data[0..n], magic[0..n]);
+}
+
+/// Whether a valid record starts anywhere behind `offset`: the difference
+/// between a torn last record and damage in the middle of a log.
+pub fn hasRecordAfter(data: []const u8, offset: usize) bool {
+    // No record of the engine is longer. The limit keeps the search linear
+    // for input made of many headers that claim huge payloads.
+    const max_record = MIN_RECORD_SIZE + 6 + 64 + 192;
+    var magic: [4]u8 = undefined;
+    std.mem.writeInt(u32, &magic, WAL_MAGIC, .little);
+    var pos = offset + 1;
+    while (std.mem.indexOfPos(u8, data, pos, &magic)) |start| : (pos = start + 1) {
+        const end = @min(data.len, start + max_record);
+        if (decodeFrame(data[0..end], start)) |_| return true else |_| {}
+    }
+    return false;
+}
+
 pub fn inspectWal(data: []const u8) WalInspection {
     var report = WalInspection{
         .total_bytes = data.len,

@@ -8,8 +8,12 @@ pub const crc32 = @import("crc32.zig");
 const VERSION = "0.4.0";
 const DEFAULT_DB_PATH = "beryl.wal";
 
-fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
-    try w.writeByte('"');
+/// Writes `"name":"..."`. Valid UTF-8 is kept; any other string is written
+/// with one `\u00XX` per byte and repeated in hexadecimal as `name_hex`, so
+/// binary keys and values can be told apart from text.
+fn writeJsonField(w: *std.Io.Writer, comptime name: []const u8, s: []const u8) !void {
+    const is_text = std.unicode.utf8ValidateSlice(s);
+    try w.writeAll("\"" ++ name ++ "\":\"");
     for (s) |ch| {
         switch (ch) {
             '"' => try w.writeAll("\\\""),
@@ -17,10 +21,8 @@ fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
             '\n' => try w.writeAll("\\n"),
             '\r' => try w.writeAll("\\r"),
             '\t' => try w.writeAll("\\t"),
-            0x08 => try w.writeAll("\\b"),
-            0x0c => try w.writeAll("\\f"),
             else => {
-                if (ch < 0x20 or ch >= 0x7f) {
+                if (ch < 0x20 or ch == 0x7f or (ch >= 0x80 and !is_text)) {
                     try w.print("\\u{x:0>4}", .{@as(u16, ch)});
                 } else {
                     try w.writeByte(ch);
@@ -29,107 +31,222 @@ fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
         }
     }
     try w.writeByte('"');
+    if (!is_text) try w.print(",\"" ++ name ++ "_hex\":\"{x}\"", .{s});
 }
 
-pub fn main(init: std.process.Init) !void {
-    const allocator = init.arena.allocator();
-    const io = init.io;
+const Context = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
 
+    /// Prints a message for the user and returns the error that ends the
+    /// command with exit code 2.
+    fn fail(self: Context, comptime fmt: []const u8, args: anytype) anyerror {
+        try self.err_out.print("Error: " ++ fmt ++ "\n", args);
+        return error.Reported;
+    }
+};
+
+pub fn main(init: std.process.Init) u8 {
     var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
-    const out = &stdout_writer.interface;
-
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &out_buf);
     var err_buf: [2048]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &err_buf);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(init.io, &err_buf);
     const err_out = &stderr_writer.interface;
+    defer err_out.flush() catch {};
 
+    const ctx = Context{
+        .allocator = init.gpa,
+        .io = init.io,
+        .out = &stdout_writer.interface,
+        .err_out = err_out,
+    };
+    const code = run(ctx, init) catch |err| {
+        if (err != error.Reported) err_out.print("Error: {t}\n", .{err}) catch {};
+        ctx.out.flush() catch {};
+        return 2;
+    };
+    ctx.out.flush() catch {
+        err_out.writeAll("Error: cannot write to standard output\n") catch {};
+        return 2;
+    };
+    return code;
+}
+
+fn run(ctx: Context, init: std.process.Init) !u8 {
     var args_list: std.ArrayList([]const u8) = .empty;
     var arg_it = init.minimal.args.iterate();
     _ = arg_it.next(); // skip executable name
     while (arg_it.next()) |arg| {
-        try args_list.append(allocator, arg);
+        try args_list.append(init.arena.allocator(), arg);
     }
 
     if (args_list.items.len == 0) {
-        try printUsage(out);
-        try out.flush();
-        return;
+        try printUsage(ctx.out);
+        return 0;
     }
 
     const cmd = args_list.items[0];
     const rest = args_list.items[1..];
+    const eql = std.mem.eql;
 
-    if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "help")) {
-        try printUsage(out);
-        try out.flush();
-        return;
+    if (eql(u8, cmd, "--help") or eql(u8, cmd, "-h") or eql(u8, cmd, "help")) {
+        try printUsage(ctx.out);
+        return 0;
     }
-
-    if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
-        try out.print("Beryl v{s} (Crash-Consistent CoW B-Tree & WAL Engine)\n", .{VERSION});
-        try out.flush();
-        return;
+    if (eql(u8, cmd, "--version") or eql(u8, cmd, "-v")) {
+        try ctx.out.print("Beryl v{s} (Crash-Consistent CoW B-Tree & WAL Engine)\n", .{VERSION});
+        return 0;
     }
-
-    if (std.mem.eql(u8, cmd, "bench")) {
-        try cmdBench(allocator, io, out, err_out, rest);
-        try out.flush();
-        try err_out.flush();
-        return;
+    if (eql(u8, cmd, "bench")) return cmdBench(ctx, try parseArguments(ctx, rest, &.{.json}, 1));
+    if (eql(u8, cmd, "put")) return cmdPut(ctx, try parseArguments(ctx, rest, &.{ .db, .json }, 2));
+    if (eql(u8, cmd, "get")) return cmdGet(ctx, try parseArguments(ctx, rest, &.{ .db, .json }, 1));
+    if (eql(u8, cmd, "delete") or eql(u8, cmd, "del")) {
+        return cmdDelete(ctx, try parseArguments(ctx, rest, &.{ .db, .json }, 1));
     }
-
-    if (std.mem.eql(u8, cmd, "put")) {
-        try cmdPut(allocator, io, out, err_out, rest);
-        try out.flush();
-        try err_out.flush();
-        return;
+    if (eql(u8, cmd, "scan")) {
+        return cmdScan(ctx, try parseArguments(ctx, rest, std.enums.values(Flag), 0));
     }
+    if (eql(u8, cmd, "stats")) return cmdStats(ctx, try parseArguments(ctx, rest, &.{ .db, .json }, 0));
+    if (eql(u8, cmd, "verify")) return cmdVerify(ctx, try parseArguments(ctx, rest, &.{ .db, .json }, 0));
+    if (eql(u8, cmd, "compact")) return cmdCompact(ctx, try parseArguments(ctx, rest, &.{ .db, .json }, 0));
 
-    if (std.mem.eql(u8, cmd, "get")) {
-        try cmdGet(allocator, io, out, err_out, rest);
-        try out.flush();
-        try err_out.flush();
-        return;
+    try printUsage(ctx.err_out);
+    return ctx.fail("unknown command '{s}'", .{cmd});
+}
+
+const Flag = enum {
+    db,
+    json,
+    prefix,
+    start,
+    end,
+    @"inclusive-end",
+    limit,
+};
+
+const Arguments = struct {
+    db: []const u8 = DEFAULT_DB_PATH,
+    json: bool = false,
+    prefix: ?[]const u8 = null,
+    start: ?[]const u8 = null,
+    end: ?[]const u8 = null,
+    inclusive_end: bool = false,
+    limit: ?usize = null,
+    positional: [2][]const u8 = undefined,
+    positional_count: usize = 0,
+
+    fn at(self: *const Arguments, i: usize) ?[]const u8 {
+        return if (i < self.positional_count) self.positional[i] else null;
     }
+};
 
-    if (std.mem.eql(u8, cmd, "delete") or std.mem.eql(u8, cmd, "del")) {
-        try cmdDelete(allocator, io, out, err_out, rest);
-        try out.flush();
-        try err_out.flush();
-        return;
+fn parseArguments(ctx: Context, args: []const []const u8, allowed: []const Flag, max_positional: usize) !Arguments {
+    var parsed: Arguments = .{};
+    var options_ended = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (!options_ended and std.mem.eql(u8, arg, "--")) {
+            options_ended = true;
+            continue;
+        }
+        if (!options_ended and std.mem.startsWith(u8, arg, "--")) {
+            const flag = std.meta.stringToEnum(Flag, arg[2..]) orelse
+                return ctx.fail("unknown option '{s}' (put `--` before keys and values that start with `--`)", .{arg});
+            if (std.mem.indexOfScalar(Flag, allowed, flag) == null) {
+                return ctx.fail("this command has no option '{s}'", .{arg});
+            }
+            switch (flag) {
+                .json => {
+                    parsed.json = true;
+                    continue;
+                },
+                .@"inclusive-end" => {
+                    parsed.inclusive_end = true;
+                    continue;
+                },
+                else => {},
+            }
+            i += 1;
+            if (i >= args.len) return ctx.fail("{s} requires a value", .{arg});
+            const value = args[i];
+            switch (flag) {
+                .db => parsed.db = value,
+                .prefix => parsed.prefix = value,
+                .start => parsed.start = value,
+                .end => parsed.end = value,
+                .limit => parsed.limit = std.fmt.parseInt(usize, value, 10) catch
+                    return ctx.fail("invalid limit '{s}'", .{value}),
+                .json, .@"inclusive-end" => unreachable,
+            }
+            continue;
+        }
+        if (parsed.positional_count >= max_positional) return ctx.fail("unexpected argument '{s}'", .{arg});
+        parsed.positional[parsed.positional_count] = arg;
+        parsed.positional_count += 1;
     }
+    return parsed;
+}
 
-    if (std.mem.eql(u8, cmd, "scan")) {
-        try cmdScan(allocator, io, out, err_out, rest);
-        try out.flush();
-        try err_out.flush();
-        return;
+const Missing = enum { create, fail };
+
+/// Rejects paths that cannot be a database before a lock file is made for them.
+fn checkBeforeLock(ctx: Context, path: []const u8, missing: Missing) !void {
+    if (path.len == 0) return ctx.fail("--db requires a path", .{});
+    var start: [4]u8 = undefined;
+    const got = std.Io.Dir.cwd().readFile(ctx.io, path, &start) catch |err| switch (err) {
+        error.FileNotFound => return if (missing == .create) {} else ctx.fail("no database at '{s}'", .{path}),
+        else => return ctx.fail("cannot open '{s}': {t}", .{ path, err }),
+    };
+    if (!wal.beginsLikeWal(got)) {
+        return ctx.fail("'{s}' is not a Beryl database; it was left unchanged", .{path});
     }
+}
 
-    if (std.mem.eql(u8, cmd, "stats")) {
-        try cmdStats(allocator, io, out, err_out, rest);
-        try out.flush();
-        try err_out.flush();
-        return;
+/// Opens the database for a command. Only `put` may start a new one; for all
+/// others a missing file is an error, so a mistyped path is not reported as an
+/// empty database.
+fn openDatabase(ctx: Context, path: []const u8, missing: Missing) !engine.BerylEngine {
+    const cwd = std.Io.Dir.cwd();
+    if (missing == .fail) {
+        cwd.access(ctx.io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return ctx.fail("no database at '{s}'", .{path}),
+            else => return ctx.fail("cannot open '{s}': {t}", .{ path, err }),
+        };
     }
-
-    if (std.mem.eql(u8, cmd, "verify")) {
-        try cmdVerify(allocator, io, out, err_out, rest);
-        try out.flush();
-        try err_out.flush();
-        return;
+    const eng = engine.BerylEngine.openFile(ctx.allocator, ctx.io, cwd, path) catch |err| switch (err) {
+        error.NotABerylLog => return ctx.fail("'{s}' is not a Beryl database; it was left unchanged", .{path}),
+        error.DamagedLog => return ctx.fail(
+            "'{s}' is damaged and has valid records behind the damage; it was left unchanged (`beryl verify` shows how many bytes before it are valid)",
+            .{path},
+        ),
+        else => return ctx.fail("cannot open '{s}': {t}", .{ path, err }),
+    };
+    if (eng.dropped_tail_bytes > 0) {
+        try ctx.err_out.print("Warning: ignored {d} bytes of an incomplete or damaged last record in '{s}'\n", .{ eng.dropped_tail_bytes, path });
     }
+    return eng;
+}
 
-    if (std.mem.eql(u8, cmd, "compact")) {
-        try cmdCompact(allocator, io, out, err_out, rest);
-        try out.flush();
-        try err_out.flush();
-        return;
+fn lockDatabase(ctx: Context, path: []const u8) !engine.WriteLock {
+    return engine.WriteLock.acquire(ctx.allocator, ctx.io, std.Io.Dir.cwd(), path) catch |err|
+        ctx.fail("cannot lock '{s}': {t}", .{ path, err });
+}
+
+fn saveDatabase(ctx: Context, eng: *const engine.BerylEngine, path: []const u8) !void {
+    eng.saveFile(ctx.io, std.Io.Dir.cwd(), path) catch |err|
+        return ctx.fail("cannot write '{s}': {t}", .{ path, err });
+}
+
+fn checkSizes(ctx: Context, key: []const u8, value: []const u8) !void {
+    if (key.len > btree.MAX_KEY_LEN) {
+        return ctx.fail("the key has {d} bytes; at most {d} are possible", .{ key.len, btree.MAX_KEY_LEN });
     }
-
-    try err_out.print("Error: unknown command '{s}'\n", .{cmd});
-    try printUsage(err_out);
-    try err_out.flush();
+    if (value.len > btree.MAX_VAL_LEN) {
+        return ctx.fail("the value has {d} bytes; at most {d} are possible", .{ value.len, btree.MAX_VAL_LEN });
+    }
 }
 
 fn printUsage(w: *std.Io.Writer) !void {
@@ -160,259 +277,126 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\      Print this help message
         \\
         \\Default WAL file path: beryl.wal (override with --db <path>)
+        \\`--` ends the options, for keys and values that start with `--`.
+        \\Exit codes: 0 success, 1 key not found or verification failed, 2 error
         \\
     );
 }
 
-fn cmdPut(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
-    args: []const []const u8,
-) !void {
-    var db_path: []const u8 = DEFAULT_DB_PATH;
-    var json_mode = false;
-    var pos: [2]?[]const u8 = .{ null, null };
-    var pos_count: usize = 0;
+fn cmdPut(ctx: Context, args: Arguments) !u8 {
+    const out = ctx.out;
+    const k = args.at(0) orelse return ctx.fail("missing key", .{});
+    const v = args.at(1) orelse return ctx.fail("missing value", .{});
+    try checkSizes(ctx, k, v);
+    try checkBeforeLock(ctx, args.db, .create);
 
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--db")) {
-            if (i + 1 >= args.len) {
-                try err_out.writeAll("Error: --db requires a file path\n");
-                return;
-            }
-            i += 1;
-            db_path = args[i];
-        } else if (std.mem.eql(u8, args[i], "--json")) {
-            json_mode = true;
-        } else if (pos_count < 2) {
-            pos[pos_count] = args[i];
-            pos_count += 1;
-        }
-    }
-
-    const k = pos[0] orelse {
-        try err_out.writeAll("Error: missing key\n");
-        return;
-    };
-    const v = pos[1] orelse {
-        try err_out.writeAll("Error: missing value\n");
-        return;
-    };
-
-    var eng = try engine.BerylEngine.openFile(allocator, io, std.Io.Dir.cwd(), db_path);
+    var lock = try lockDatabase(ctx, args.db);
+    defer lock.release(ctx.io);
+    var eng = try openDatabase(ctx, args.db, .create);
     defer eng.deinit();
 
     try eng.put(k, v);
     const root = try eng.commit();
-    try eng.saveFile(io, std.Io.Dir.cwd(), db_path);
+    try saveDatabase(ctx, &eng, args.db);
 
-    if (json_mode) {
-        try out.writeAll("{\"ok\":true,\"op\":\"put\",\"key\":");
-        try writeJsonString(out, k);
-        try out.writeAll(",\"value\":");
-        try writeJsonString(out, v);
+    if (args.json) {
+        try out.writeAll("{\"ok\":true,\"op\":\"put\",");
+        try writeJsonField(out, "key", k);
+        try out.writeByte(',');
+        try writeJsonField(out, "value", v);
         try out.print(",\"root_page_id\":{d},\"wal_bytes\":{d}}}\n", .{ root, eng.getWalBytes().len });
     } else {
         try out.print("Committed key '{s}' = '{s}' at root page {d}\n", .{ k, v, root });
     }
+    return 0;
 }
 
-fn cmdGet(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
-    args: []const []const u8,
-) !void {
-    var db_path: []const u8 = DEFAULT_DB_PATH;
-    var json_mode = false;
-    var key: ?[]const u8 = null;
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--db")) {
-            if (i + 1 >= args.len) {
-                try err_out.writeAll("Error: --db requires a file path\n");
-                return;
-            }
-            i += 1;
-            db_path = args[i];
-        } else if (std.mem.eql(u8, args[i], "--json")) {
-            json_mode = true;
-        } else if (key == null) {
-            key = args[i];
-        }
-    }
-
-    const k = key orelse {
-        try err_out.writeAll("Error: missing key\n");
-        return;
-    };
-
-    var eng = try engine.BerylEngine.openFile(allocator, io, std.Io.Dir.cwd(), db_path);
+fn cmdGet(ctx: Context, args: Arguments) !u8 {
+    const out = ctx.out;
+    const k = args.at(0) orelse return ctx.fail("missing key", .{});
+    var eng = try openDatabase(ctx, args.db, .fail);
     defer eng.deinit();
 
     if (try eng.get(k)) |kv| {
-        if (json_mode) {
-            try out.writeAll("{\"found\":true,\"key\":");
-            try writeJsonString(out, kv.getKey());
-            try out.writeAll(",\"value\":");
-            try writeJsonString(out, kv.getValue());
+        if (args.json) {
+            try out.writeAll("{\"found\":true,");
+            try writeJsonField(out, "key", kv.getKey());
+            try out.writeByte(',');
+            try writeJsonField(out, "value", kv.getValue());
             try out.writeAll("}\n");
         } else {
             try out.print("{s}\n", .{kv.getValue()});
         }
-    } else {
-        if (json_mode) {
-            try out.writeAll("{\"found\":false,\"key\":");
-            try writeJsonString(out, k);
-            try out.writeAll("}\n");
-        } else {
-            try out.print("Key '{s}' not found\n", .{k});
-        }
+        return 0;
     }
+    if (args.json) {
+        try out.writeAll("{\"found\":false,");
+        try writeJsonField(out, "key", k);
+        try out.writeAll("}\n");
+    } else {
+        // Not on standard output, where it would look like a value.
+        try ctx.err_out.print("Key '{s}' not found\n", .{k});
+    }
+    return 1;
 }
 
-fn cmdDelete(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
-    args: []const []const u8,
-) !void {
-    var db_path: []const u8 = DEFAULT_DB_PATH;
-    var json_mode = false;
-    var key: ?[]const u8 = null;
+fn cmdDelete(ctx: Context, args: Arguments) !u8 {
+    const out = ctx.out;
+    const k = args.at(0) orelse return ctx.fail("missing key", .{});
+    try checkSizes(ctx, k, "");
 
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--db")) {
-            if (i + 1 >= args.len) {
-                try err_out.writeAll("Error: --db requires a file path\n");
-                return;
-            }
-            i += 1;
-            db_path = args[i];
-        } else if (std.mem.eql(u8, args[i], "--json")) {
-            json_mode = true;
-        } else if (key == null) {
-            key = args[i];
-        }
-    }
-
-    const k = key orelse {
-        try err_out.writeAll("Error: missing key\n");
-        return;
-    };
-
-    var eng = try engine.BerylEngine.openFile(allocator, io, std.Io.Dir.cwd(), db_path);
+    try checkBeforeLock(ctx, args.db, .fail);
+    var lock = try lockDatabase(ctx, args.db);
+    defer lock.release(ctx.io);
+    var eng = try openDatabase(ctx, args.db, .fail);
     defer eng.deinit();
 
     const deleted = try eng.delete(k);
     var root = eng.committed_root;
     if (deleted) {
         root = try eng.commit();
-        try eng.saveFile(io, std.Io.Dir.cwd(), db_path);
+        try saveDatabase(ctx, &eng, args.db);
     }
 
-    if (json_mode) {
-        try out.print("{{\"ok\":true,\"op\":\"delete\",\"deleted\":{s},\"key\":", .{if (deleted) "true" else "false"});
-        try writeJsonString(out, k);
+    if (args.json) {
+        try out.print("{{\"ok\":true,\"op\":\"delete\",\"deleted\":{s},", .{if (deleted) "true" else "false"});
+        try writeJsonField(out, "key", k);
         try out.print(",\"root_page_id\":{d}}}\n", .{root});
     } else if (deleted) {
         try out.print("Deleted key '{s}' at root page {d}\n", .{ k, root });
     } else {
-        try out.print("Key '{s}' not found\n", .{k});
+        try ctx.err_out.print("Key '{s}' not found\n", .{k});
     }
+    return if (deleted) 0 else 1;
 }
 
-fn cmdScan(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
-    args: []const []const u8,
-) !void {
-    var db_path: []const u8 = DEFAULT_DB_PATH;
-    var json_mode = false;
-    var prefix: ?[]const u8 = null;
-    var start_key: ?[]const u8 = null;
-    var end_key: ?[]const u8 = null;
-    var inclusive_end = false;
-    var limit: ?usize = null;
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--db")) {
-            if (i + 1 >= args.len) {
-                try err_out.writeAll("Error: --db requires a file path\n");
-                return;
-            }
-            i += 1;
-            db_path = args[i];
-        } else if (std.mem.eql(u8, args[i], "--prefix")) {
-            if (i + 1 >= args.len) {
-                try err_out.writeAll("Error: --prefix requires a value\n");
-                return;
-            }
-            i += 1;
-            prefix = args[i];
-        } else if (std.mem.eql(u8, args[i], "--start")) {
-            if (i + 1 >= args.len) {
-                try err_out.writeAll("Error: --start requires a key\n");
-                return;
-            }
-            i += 1;
-            start_key = args[i];
-        } else if (std.mem.eql(u8, args[i], "--end")) {
-            if (i + 1 >= args.len) {
-                try err_out.writeAll("Error: --end requires a key\n");
-                return;
-            }
-            i += 1;
-            end_key = args[i];
-        } else if (std.mem.eql(u8, args[i], "--inclusive-end")) {
-            inclusive_end = true;
-        } else if (std.mem.eql(u8, args[i], "--limit")) {
-            if (i + 1 >= args.len) {
-                try err_out.writeAll("Error: --limit requires an integer\n");
-                return;
-            }
-            i += 1;
-            limit = std.fmt.parseInt(usize, args[i], 10) catch {
-                try err_out.print("Error: invalid limit '{s}'\n", .{args[i]});
-                return;
-            };
-        } else if (std.mem.eql(u8, args[i], "--json")) {
-            json_mode = true;
-        }
+fn cmdScan(ctx: Context, args: Arguments) !u8 {
+    const out = ctx.out;
+    if (args.prefix != null and (args.start != null or args.end != null or args.inclusive_end)) {
+        return ctx.fail("--prefix cannot be combined with --start, --end or --inclusive-end", .{});
     }
-
-    var eng = try engine.BerylEngine.openFile(allocator, io, std.Io.Dir.cwd(), db_path);
+    var eng = try openDatabase(ctx, args.db, .fail);
     defer eng.deinit();
 
-    const items = if (prefix) |p|
-        try eng.scanPrefix(allocator, p, limit)
+    const items = if (args.prefix) |p|
+        try eng.scanPrefix(ctx.allocator, p, args.limit)
     else
-        try eng.scanRange(allocator, .{
-            .start_key = start_key,
-            .end_key = end_key,
-            .inclusive_end = inclusive_end,
-            .limit = limit,
+        try eng.scanRange(ctx.allocator, .{
+            .start_key = args.start,
+            .end_key = args.end,
+            .inclusive_end = args.inclusive_end,
+            .limit = args.limit,
         });
-    defer allocator.free(items);
+    defer ctx.allocator.free(items);
 
-    if (json_mode) {
+    if (args.json) {
         try out.print("{{\"count\":{d},\"entries\":[", .{items.len});
         for (items, 0..) |*kv, idx| {
             if (idx > 0) try out.writeByte(',');
-            try out.writeAll("{\"key\":");
-            try writeJsonString(out, kv.getKey());
-            try out.writeAll(",\"value\":");
-            try writeJsonString(out, kv.getValue());
+            try out.writeByte('{');
+            try writeJsonField(out, "key", kv.getKey());
+            try out.writeByte(',');
+            try writeJsonField(out, "value", kv.getValue());
             try out.writeByte('}');
         }
         try out.writeAll("]}\n");
@@ -421,41 +405,22 @@ fn cmdScan(
             try out.print("{s}\t{s}\n", .{ kv.getKey(), kv.getValue() });
         }
     }
+    return 0;
 }
 
-fn cmdStats(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
-    args: []const []const u8,
-) !void {
-    var db_path: []const u8 = DEFAULT_DB_PATH;
-    var json_mode = false;
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--db")) {
-            if (i + 1 >= args.len) {
-                try err_out.writeAll("Error: --db requires a file path\n");
-                return;
-            }
-            i += 1;
-            db_path = args[i];
-        } else if (std.mem.eql(u8, args[i], "--json")) {
-            json_mode = true;
-        }
-    }
-
-    var eng = try engine.BerylEngine.openFile(allocator, io, std.Io.Dir.cwd(), db_path);
+fn cmdStats(ctx: Context, args: Arguments) !u8 {
+    const out = ctx.out;
+    const db_path = args.db;
+    const json_mode = args.json;
+    var eng = try openDatabase(ctx, db_path, .fail);
     defer eng.deinit();
 
     const st = try eng.stats();
     if (json_mode) {
         try out.print(
-            \\{{"db":
+            \\{{
         , .{});
-        try writeJsonString(out, db_path);
+        try writeJsonField(out, "db", db_path);
         try out.print(
             \\,"root_page_id":{d},"generation":{d},"height":{d},"key_count":{d},"leaf_pages":{d},"internal_pages":{d},"reachable_pages":{d},"total_allocated_pages":{d},"dead_pages":{d},"avg_fill_factor":{d:.4},"wal_bytes":{d},"wal_records":{d},"wal_clean":{s},"snapshots":{d}}}
             \\
@@ -504,46 +469,24 @@ fn cmdStats(
             st.snapshot_count,
         });
     }
+    return 0;
 }
 
-fn cmdVerify(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
-    args: []const []const u8,
-) !void {
-    var db_path: []const u8 = DEFAULT_DB_PATH;
-    var json_mode = false;
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--db")) {
-            if (i + 1 >= args.len) {
-                try err_out.writeAll("Error: --db requires a file path\n");
-                return;
-            }
-            i += 1;
-            db_path = args[i];
-        } else if (std.mem.eql(u8, args[i], "--json")) {
-            json_mode = true;
-        }
-    }
-
-    const raw_wal = std.Io.Dir.cwd().readFileAlloc(io, db_path, allocator, .unlimited) catch |err| switch (err) {
-        error.FileNotFound => try allocator.alloc(u8, 0),
-        else => return err,
-    };
-    defer allocator.free(raw_wal);
+fn cmdVerify(ctx: Context, args: Arguments) !u8 {
+    const out = ctx.out;
+    const raw_wal = std.Io.Dir.cwd().readFileAlloc(ctx.io, args.db, ctx.allocator, .unlimited) catch |err|
+        return ctx.fail("cannot read '{s}': {t}", .{ args.db, err });
+    defer ctx.allocator.free(raw_wal);
 
     const raw_insp = wal.inspectWal(raw_wal);
 
-    var eng = try engine.BerylEngine.recoverFromWal(allocator, raw_wal);
+    var eng = engine.BerylEngine.recoverFromWal(ctx.allocator, raw_wal) catch |err|
+        return ctx.fail("cannot replay '{s}': {t}", .{ args.db, err });
     defer eng.deinit();
 
     const tree_stats = try eng.tree.verify(eng.committed_root);
 
-    if (json_mode) {
+    if (args.json) {
         try out.print(
             \\{{"ok":{s},"wal_clean":{s},"wal_bytes":{d},"wal_valid_bytes":{d},"wal_trailing_corrupt_bytes":{d},"wal_records":{d},"tree_height":{d},"key_count":{d},"reachable_pages":{d}
         , .{
@@ -558,8 +501,8 @@ fn cmdVerify(
             tree_stats.reachable_pages,
         });
         if (raw_insp.first_error) |e| {
-            try out.writeAll(",\"wal_error\":");
-            try writeJsonString(out, e);
+            try out.writeByte(',');
+            try writeJsonField(out, "wal_error", e);
         }
         try out.writeAll("}\n");
     } else {
@@ -577,37 +520,21 @@ fn cmdVerify(
             tree_stats.reachable_pages,
         });
     }
+    return if (raw_insp.clean) 0 else 1;
 }
 
-fn cmdCompact(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
-    args: []const []const u8,
-) !void {
-    var db_path: []const u8 = DEFAULT_DB_PATH;
-    var json_mode = false;
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--db")) {
-            if (i + 1 >= args.len) {
-                try err_out.writeAll("Error: --db requires a file path\n");
-                return;
-            }
-            i += 1;
-            db_path = args[i];
-        } else if (std.mem.eql(u8, args[i], "--json")) {
-            json_mode = true;
-        }
-    }
-
-    var eng = try engine.BerylEngine.openFile(allocator, io, std.Io.Dir.cwd(), db_path);
+fn cmdCompact(ctx: Context, args: Arguments) !u8 {
+    const out = ctx.out;
+    const db_path = args.db;
+    const json_mode = args.json;
+    try checkBeforeLock(ctx, db_path, .fail);
+    var lock = try lockDatabase(ctx, db_path);
+    defer lock.release(ctx.io);
+    var eng = try openDatabase(ctx, db_path, .fail);
     defer eng.deinit();
 
     const rep = try eng.compact();
-    try eng.saveFile(io, std.Io.Dir.cwd(), db_path);
+    try saveDatabase(ctx, &eng, db_path);
 
     if (json_mode) {
         try out.print(
@@ -636,28 +563,18 @@ fn cmdCompact(
             rep.wal_bytes_after,
         });
     }
+    return 0;
 }
 
-fn cmdBench(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
-    args: []const []const u8,
-) !void {
-    var count: usize = 1000;
-    var json_mode = false;
-
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_mode = true;
-        } else {
-            count = std.fmt.parseInt(usize, arg, 10) catch {
-                try err_out.print("Error: invalid benchmark count '{s}'\n", .{arg});
-                return;
-            };
-        }
-    }
+fn cmdBench(ctx: Context, args: Arguments) !u8 {
+    const allocator = ctx.allocator;
+    const io = ctx.io;
+    const out = ctx.out;
+    const json_mode = args.json;
+    const count: usize = if (args.at(0)) |arg|
+        std.fmt.parseInt(usize, arg, 10) catch return ctx.fail("invalid benchmark count '{s}'", .{arg})
+    else
+        1000;
 
     var eng = try engine.BerylEngine.init(allocator);
     defer eng.deinit();
@@ -786,6 +703,7 @@ fn cmdBench(
             if (st.ok) "OK" else "FAILED",
         });
     }
+    return 0;
 }
 
 fn durationMs(t0: std.Io.Clock.Timestamp, t1: std.Io.Clock.Timestamp) f64 {
@@ -801,6 +719,16 @@ fn cAbiAllocator() std.mem.Allocator {
     return if (builtin.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
 }
 
+fn cAbiIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+/// C callers may pass a null pointer for an empty key or value.
+fn bytes(ptr: ?[*]const u8, len: usize) ?[]const u8 {
+    if (len == 0) return "";
+    return (ptr orelse return null)[0..len];
+}
+
 // C-ABI Exports for foreign language embedding
 pub export fn beryl_create() ?*anyopaque {
     const allocator = cAbiAllocator();
@@ -810,6 +738,31 @@ pub export fn beryl_create() ?*anyopaque {
         return null;
     };
     return @ptrCast(eng_ptr);
+}
+
+/// Opens the database file at `path`, or an empty database when there is no
+/// such file. Returns null when it cannot be read, is not a Beryl file, or is
+/// damaged before its last record.
+pub export fn beryl_open(path_ptr: ?[*]const u8, path_len: usize) ?*anyopaque {
+    const path = bytes(path_ptr, path_len) orelse return null;
+    const allocator = cAbiAllocator();
+    const eng_ptr = allocator.create(engine.BerylEngine) catch return null;
+    eng_ptr.* = engine.BerylEngine.openFile(allocator, cAbiIo(), std.Io.Dir.cwd(), path) catch {
+        allocator.destroy(eng_ptr);
+        return null;
+    };
+    return @ptrCast(eng_ptr);
+}
+
+/// Writes all committed transactions to `path`, replacing the file atomically.
+/// Refuses (-2) while a transaction is open.
+pub export fn beryl_save(handle: ?*anyopaque, path_ptr: ?[*]const u8, path_len: usize) i32 {
+    if (handle == null) return -1;
+    const eng: *engine.BerylEngine = @ptrCast(@alignCast(handle.?));
+    const path = bytes(path_ptr, path_len) orelse return -2;
+    if (eng.tx_in_progress) return -2;
+    eng.saveFile(cAbiIo(), std.Io.Dir.cwd(), path) catch return -2;
+    return 0;
 }
 
 pub export fn beryl_destroy(handle: ?*anyopaque) void {
@@ -826,18 +779,18 @@ pub export fn beryl_begin(handle: ?*anyopaque) u64 {
     return eng.beginTransaction() catch 0;
 }
 
-pub export fn beryl_put(handle: ?*anyopaque, key_ptr: [*]const u8, key_len: usize, val_ptr: [*]const u8, val_len: usize) i32 {
+pub export fn beryl_put(handle: ?*anyopaque, key_ptr: ?[*]const u8, key_len: usize, val_ptr: ?[*]const u8, val_len: usize) i32 {
     if (handle == null) return -1;
     const eng: *engine.BerylEngine = @ptrCast(@alignCast(handle.?));
-    const k = key_ptr[0..key_len];
-    const v = val_ptr[0..val_len];
+    const k = bytes(key_ptr, key_len) orelse return -2;
+    const v = bytes(val_ptr, val_len) orelse return -2;
     eng.put(k, v) catch return -2;
     return 0;
 }
 
 pub export fn beryl_get(
     handle: ?*anyopaque,
-    key_ptr: [*]const u8,
+    key_ptr: ?[*]const u8,
     key_len: usize,
     out_buf: ?[*]u8,
     out_cap: usize,
@@ -845,7 +798,7 @@ pub export fn beryl_get(
 ) i32 {
     if (handle == null) return -1;
     const eng: *engine.BerylEngine = @ptrCast(@alignCast(handle.?));
-    const k = key_ptr[0..key_len];
+    const k = bytes(key_ptr, key_len) orelse return -2;
     const maybe_kv = eng.get(k) catch return -2;
     return copyKvToCOut(maybe_kv, out_buf, out_cap, out_len);
 }
@@ -853,7 +806,7 @@ pub export fn beryl_get(
 pub export fn beryl_get_at(
     handle: ?*anyopaque,
     root_id: u32,
-    key_ptr: [*]const u8,
+    key_ptr: ?[*]const u8,
     key_len: usize,
     out_buf: ?[*]u8,
     out_cap: usize,
@@ -861,7 +814,7 @@ pub export fn beryl_get_at(
 ) i32 {
     if (handle == null) return -1;
     const eng: *engine.BerylEngine = @ptrCast(@alignCast(handle.?));
-    const k = key_ptr[0..key_len];
+    const k = bytes(key_ptr, key_len) orelse return -2;
     const maybe_kv = eng.getAtSnapshot(root_id, k) catch return -2;
     return copyKvToCOut(maybe_kv, out_buf, out_cap, out_len);
 }
@@ -881,10 +834,10 @@ fn copyKvToCOut(maybe_kv: ?btree.KeyValue, out_buf: ?[*]u8, out_cap: usize, out_
     return 0;
 }
 
-pub export fn beryl_delete(handle: ?*anyopaque, key_ptr: [*]const u8, key_len: usize) i32 {
+pub export fn beryl_delete(handle: ?*anyopaque, key_ptr: ?[*]const u8, key_len: usize) i32 {
     if (handle == null) return -1;
     const eng: *engine.BerylEngine = @ptrCast(@alignCast(handle.?));
-    const k = key_ptr[0..key_len];
+    const k = bytes(key_ptr, key_len) orelse return -2;
     const deleted = eng.delete(k) catch return -2;
     return if (deleted) 0 else 1;
 }
@@ -971,6 +924,40 @@ test "C-ABI lifecycle, snapshot reads, deletes, verify, and compaction" {
     try std.testing.expectEqual(@as(i32, 0), beryl_checkpoint(h));
     try std.testing.expectEqual(@as(i32, 0), beryl_compact(h));
     try std.testing.expectEqual(@as(i32, 0), beryl_verify(h));
+}
+
+test "C-ABI accepts null for empty strings and persists through open and save" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/c.wal", .{path_buf[0..dir_len]});
+    defer std.testing.allocator.free(path);
+
+    const h = beryl_open(path.ptr, path.len) orelse return error.OpenFailed;
+    try std.testing.expectEqual(@as(i32, 0), beryl_put(h, "k", 1, null, 0));
+    try std.testing.expectEqual(@as(i32, -2), beryl_put(h, null, 3, "v", 1));
+    try std.testing.expectEqual(@as(i32, -2), beryl_save(h, path.ptr, path.len));
+    try std.testing.expect(beryl_commit(h) != 0);
+    try std.testing.expectEqual(@as(i32, 0), beryl_save(h, path.ptr, path.len));
+    beryl_destroy(h);
+
+    const again = beryl_open(path.ptr, path.len) orelse return error.OpenFailed;
+    defer beryl_destroy(again);
+    try std.testing.expectEqual(@as(usize, 1), beryl_count(again));
+    var len: usize = 9;
+    try std.testing.expectEqual(@as(i32, 0), beryl_get(again, "k", 1, null, 0, &len));
+    try std.testing.expectEqual(@as(usize, 0), len);
+}
+
+test "JSON output keeps UTF-8 and marks binary strings" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeJsonField(&w, "key", "\xc3\xa9\"\n");
+    try std.testing.expectEqualStrings("\"key\":\"\xc3\xa9\\\"\\n\"", w.buffered());
+    w = std.Io.Writer.fixed(&buf);
+    try writeJsonField(&w, "key", "a\xff");
+    try std.testing.expectEqualStrings("\"key\":\"a\\u00ff\",\"key_hex\":\"61ff\"", w.buffered());
 }
 
 test {

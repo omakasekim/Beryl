@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 pub const wal = @import("wal.zig");
 pub const btree = @import("btree.zig");
 
@@ -52,6 +53,9 @@ pub const BerylEngine = struct {
     tx_in_progress: bool,
     tx_dirty: bool = false,
     snapshots: std.ArrayList(SnapshotInfo) = .empty,
+    /// Bytes at the end of the recovered log that were not a valid record and
+    /// were left out.
+    dropped_tail_bytes: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) !BerylEngine {
         const store_ptr = try allocator.create(btree.PageStore);
@@ -84,6 +88,7 @@ pub const BerylEngine = struct {
 
     pub fn beginTransaction(self: *BerylEngine) !u64 {
         if (self.tx_in_progress) return error.TransactionAlreadyActive;
+        if (self.active_tx_id == std.math.maxInt(u64)) return error.TransactionIdExhausted;
         self.tx_in_progress = true;
         self.tx_dirty = false;
         // Pages allocated by this transaction are invisible to every snapshot
@@ -323,6 +328,7 @@ pub const BerylEngine = struct {
     ) !CompactionReport {
         if (self.tx_in_progress) return error.CannotCompactActiveTx;
         if (pinned_roots.len != out_remapped.len) return error.InvalidPinnedBuffer;
+        if (self.active_tx_id == std.math.maxInt(u64)) return error.TransactionIdExhausted;
 
         const pages_before = self.store.allocatedPageCount();
         const wal_bytes_before = self.wal_writer.buffer.items.len;
@@ -521,7 +527,9 @@ pub const BerylEngine = struct {
         }
 
         engine.tree.root_id = engine.committed_root;
+        if (max_seen_tx_id == std.math.maxInt(u64)) return error.TransactionIdExhausted;
         engine.active_tx_id = @max(engine.active_tx_id, max_seen_tx_id + 1);
+        engine.dropped_tail_bytes = wal_data.len - last_valid_offset;
         engine.tx_in_progress = false;
         engine.tx_dirty = false;
 
@@ -530,6 +538,11 @@ pub const BerylEngine = struct {
 
     /// Loads an engine from a WAL file on disk (creating an empty engine if the
     /// file does not exist yet).
+    ///
+    /// A damaged or incomplete last record is dropped (`dropped_tail_bytes`).
+    /// Saving replaces the whole file, so contents that would be lost that way
+    /// are refused: `error.NotABerylLog` for a file that does not begin like a
+    /// log, `error.DamagedLog` when valid records follow the damage.
     pub fn openFile(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -542,25 +555,97 @@ pub const BerylEngine = struct {
         };
         defer allocator.free(wal_bytes);
 
-        return try BerylEngine.recoverFromWal(allocator, wal_bytes);
+        if (!wal.beginsLikeWal(wal_bytes)) return error.NotABerylLog;
+        var engine = try BerylEngine.recoverFromWal(allocator, wal_bytes);
+        errdefer engine.deinit();
+        if (engine.dropped_tail_bytes > 0 and
+            wal.hasRecordAfter(wal_bytes, wal_bytes.len - engine.dropped_tail_bytes))
+        {
+            return error.DamagedLog;
+        }
+        return engine;
     }
 
-    /// Atomically persists the engine's WAL buffer to disk with fsync + rename.
+    /// Atomically persists the engine's WAL buffer to disk: write to a
+    /// temporary file, flush it to the device, rename. An existing file keeps
+    /// its permissions, and a symbolic link keeps pointing to it.
     pub fn saveFile(
         self: *const BerylEngine,
         io: std.Io,
         dir: std.Io.Dir,
         sub_path: []const u8,
     ) !void {
-        var atomic_file = try dir.createFileAtomic(io, sub_path, .{
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const target = resolveLinks(io, dir, sub_path, &path_buffer);
+        const permissions: ?std.Io.File.Permissions = if (dir.statFile(io, target, .{})) |st|
+            st.permissions
+        else |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+
+        var atomic_file = try dir.createFileAtomic(io, target, .{
             .replace = true,
             .make_path = true,
+            .permissions = permissions orelse .default_file,
         });
         defer atomic_file.deinit(io);
+        if (permissions) |p| try atomic_file.file.setPermissions(io, p);
 
         try atomic_file.file.writeStreamingAll(io, self.getWalBytes());
-        atomic_file.file.sync(io) catch {};
+        try syncToDevice(io, atomic_file.file);
         try atomic_file.replace(io);
+        syncDirectory(io, dir, target);
+    }
+};
+
+/// The file behind `sub_path` when it is a symbolic link, so that a rename
+/// replaces that file and not the link.
+fn resolveLinks(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, buffer: *[std.Io.Dir.max_path_bytes]u8) []const u8 {
+    const st = dir.statFile(io, sub_path, .{ .follow_symlinks = false }) catch return sub_path;
+    if (st.kind != .sym_link) return sub_path;
+    const len = dir.realPathFile(io, sub_path, buffer) catch return sub_path;
+    return buffer[0..len];
+}
+
+fn syncToDevice(io: std.Io, file: std.Io.File) !void {
+    if (builtin.os.tag.isDarwin()) {
+        // fsync on macOS leaves the data in the drive's cache. File systems
+        // without F_FULLFSYNC fall through to fsync.
+        if (std.c.fcntl(file.handle, std.c.F.FULLFSYNC) != -1) return;
+    }
+    try file.sync(io);
+}
+
+/// Makes the rename itself durable. The new contents are in place already, so
+/// a file system that cannot flush a directory is not an error.
+fn syncDirectory(io: std.Io, dir: std.Io.Dir, path: []const u8) void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    var parent = dir.openDir(io, std.fs.path.dirname(path) orelse ".", .{ .iterate = true }) catch return;
+    defer parent.close(io);
+    _ = std.posix.system.fsync(parent.handle);
+}
+
+/// Keeps other Beryl processes from changing a database between reading and
+/// saving it. The lock is held on `<database>.lock`, because saving replaces
+/// the database file itself; that empty file stays behind. It is released by
+/// the operating system if the process dies.
+pub const WriteLock = struct {
+    file: std.Io.File,
+
+    /// Waits until no other process holds the lock.
+    pub fn acquire(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, db_path: []const u8) !WriteLock {
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const target = resolveLinks(io, dir, db_path, &path_buffer);
+        const lock_path = try std.mem.concat(allocator, u8, &.{ target, ".lock" });
+        defer allocator.free(lock_path);
+        if (std.fs.path.dirname(lock_path)) |parent| try dir.createDirPath(io, parent);
+        return .{ .file = try dir.createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive }) };
+    }
+
+    pub fn release(self: *WriteLock, io: std.Io) void {
+        self.file.close(io);
+        self.* = undefined;
     }
 };
 
@@ -873,4 +958,116 @@ test "BerylEngine bulk transaction reuses its own pages instead of copying per w
     // (over 6000 pages here); in-place reuse only leaves split remnants.
     try std.testing.expect(st.tree.total_allocated_pages <= 2 * st.tree.reachable_pages + 1);
     _ = try engine.verify();
+}
+
+test "openFile refuses files it would destroy and reports a dropped tail" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "my notes\n" });
+    try std.testing.expectError(error.NotABerylLog, BerylEngine.openFile(gpa, io, tmp.dir, "notes.txt"));
+
+    var eng = try BerylEngine.init(gpa);
+    defer eng.deinit();
+    var last_start: usize = 0;
+    for ([_][]const u8{ "a", "b", "c" }) |k| {
+        last_start = eng.getWalBytes().len;
+        try eng.put(k, "value");
+        _ = try eng.commit();
+    }
+    const good = eng.getWalBytes();
+    const bad = try gpa.dupe(u8, good);
+    defer gpa.free(bad);
+
+    // One changed byte anywhere before the last record must not cost the
+    // commits behind it.
+    for (0..last_start) |i| {
+        bad[i] ^= 0x10;
+        defer bad[i] ^= 0x10;
+        try tmp.dir.writeFile(io, .{ .sub_path = "bad.wal", .data = bad });
+        const want: anyerror = if (i < 4) error.NotABerylLog else error.DamagedLog;
+        try std.testing.expectError(want, BerylEngine.openFile(gpa, io, tmp.dir, "bad.wal"));
+    }
+
+    // Every truncation opens and keeps the commits that are complete.
+    for (1..good.len) |cut| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "cut.wal", .data = good[0..cut] });
+        var e = try BerylEngine.openFile(gpa, io, tmp.dir, "cut.wal");
+        defer e.deinit();
+        try std.testing.expectEqual(cut, e.getWalBytes().len + e.dropped_tail_bytes);
+        try std.testing.expectEqual(cut * 3 / good.len, try e.count());
+    }
+}
+
+test "saveFile keeps permissions and symbolic links" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var eng = try BerylEngine.init(gpa);
+    defer eng.deinit();
+    try eng.put("k", "v");
+    _ = try eng.commit();
+    try eng.saveFile(io, tmp.dir, "real.wal");
+    try tmp.dir.setFilePermissions(io, "real.wal", .fromMode(0o600), .{});
+    try tmp.dir.symLink(io, "real.wal", "link.wal", .{});
+
+    try eng.put("k2", "v");
+    _ = try eng.commit();
+    try eng.saveFile(io, tmp.dir, "link.wal");
+
+    try std.testing.expectEqual(.sym_link, (try tmp.dir.statFile(io, "link.wal", .{ .follow_symlinks = false })).kind);
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast((try tmp.dir.statFile(io, "real.wal", .{})).permissions.toMode() & 0o777)));
+    var again = try BerylEngine.openFile(gpa, io, tmp.dir, "real.wal");
+    defer again.deinit();
+    try std.testing.expectEqual(@as(usize, 2), try again.count());
+}
+
+test "the largest transaction id is an error, not an overflow" {
+    const gpa = std.testing.allocator;
+    var w = wal.WalWriter.init(gpa);
+    defer w.deinit();
+    try w.appendRecord(.{ .commit = .{ .tx_id = std.math.maxInt(u64) - 1, .root_page_id = 1, .generation = 1 } });
+    var eng = try BerylEngine.recoverFromWal(gpa, w.writtenBytes());
+    defer eng.deinit();
+    try std.testing.expectError(error.TransactionIdExhausted, eng.put("k", "v"));
+    try std.testing.expectError(error.TransactionIdExhausted, eng.compact());
+
+    w.reset();
+    try w.appendRecord(.{ .abort = .{ .tx_id = std.math.maxInt(u64) } });
+    try std.testing.expectError(error.TransactionIdExhausted, BerylEngine.recoverFromWal(gpa, w.writtenBytes()));
+}
+
+fn exerciseAllocations(gpa: std.mem.Allocator) !void {
+    var eng = try BerylEngine.init(gpa);
+    defer eng.deinit();
+    var kbuf: [8]u8 = undefined;
+    for (0..40) |i| {
+        const key = std.fmt.bufPrint(&kbuf, "k{d}", .{i % 30}) catch unreachable;
+        const before = try eng.count();
+        eng.put(key, "value") catch |err| {
+            // A failed write must leave the engine usable and unchanged.
+            try std.testing.expectEqual(before, try eng.count());
+            _ = try eng.verify();
+            return err;
+        };
+        if (i % 7 == 6) _ = try eng.commit();
+    }
+    _ = try eng.commit();
+    _ = try eng.delete("k3");
+    eng.rollback();
+    const root = eng.committed_root;
+    var remapped: [1]btree.PageId = undefined;
+    _ = try eng.compactWithPinnedSnapshots(&.{root}, &remapped);
+    var recovered = try BerylEngine.recoverFromWal(gpa, eng.getWalBytes());
+    defer recovered.deinit();
+    try std.testing.expectEqual(@as(usize, 30), try recovered.count());
+}
+
+test "every allocation failure is reported without leaks or damage" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseAllocations, .{});
 }
