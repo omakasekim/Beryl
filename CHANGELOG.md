@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Fixed
+- `put` and `compact` replaced any file given as `--db`, a text file for example, with a new database. Files that are not Beryl logs are now refused and left unchanged.
+- Damage in the middle of a log made every later commit vanish silently, and the next write removed them from disk. Such a log is now refused (`error.DamagedLog`); a torn last record is still dropped, with a warning.
+- Processes writing at the same time lost each other's commits (20 parallel `put`s kept 14). Writing commands now take a lock (`WriteLock`).
+- A failed `fsync` was ignored. It is now an error; on macOS the data is flushed out of the drive's cache, and the directory is flushed after the rename.
+- Saving reset the file's permissions (0600 became 0644) and replaced a symbolic link by a file.
+- A log with the largest transaction id overflowed a counter.
+- JSON output turned every non-ASCII character into its Latin-1 bytes (`é` became `Ã©`).
+- Unknown options were stored as keys or values, surplus arguments were ignored, and `verify` reported a missing file as intact.
+- C functions accept a null pointer for an empty key or value.
+
+### Changed
+- Exit codes: 0 success, 1 key not found or damage found, 2 error. Every handled error used to exit with 0. "Not found" is written to standard error, where it cannot be taken for a value.
+- Commands other than `put` no longer treat a missing file as an empty database.
+- The command line tool frees memory as it goes; peak RSS of `bench 20000`: 138 MB -> 50 MB.
+
+### Added
+- C functions `beryl_open` and `beryl_save`; C programs could not store a database before.
+- Tests for damage at every byte, truncation at every length, every allocation failure, permissions and links.
+
 ## 0.4.0 - 2026-12-22
 
 ### Changed
