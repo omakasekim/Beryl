@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 0.5.0 - 2026-12-24
 
 ### Fixed
 - `put` and `compact` replaced any file given as `--db`, a text file for example, with a new database. Files that are not Beryl logs are now refused and left unchanged.

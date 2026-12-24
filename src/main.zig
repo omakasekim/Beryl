@@ -5,7 +5,7 @@ pub const btree = @import("btree.zig");
 pub const engine = @import("engine.zig");
 pub const crc32 = @import("crc32.zig");
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 const DEFAULT_DB_PATH = "beryl.wal";
 
 /// Writes `"name":"..."`. Valid UTF-8 is kept; any other string is written
