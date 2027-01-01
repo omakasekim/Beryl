@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Fixed
+- Saving through a symbolic link whose file did not exist yet put the database in the place of the link, and the file it names was never created. The link is now followed, and the lock file is next to the database.
+
 ## 0.5.0 - 2026-12-24
 
 ### Fixed

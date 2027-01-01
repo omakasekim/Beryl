@@ -576,7 +576,7 @@ pub const BerylEngine = struct {
         sub_path: []const u8,
     ) !void {
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const target = resolveLinks(io, dir, sub_path, &path_buffer);
+        const target = try resolveLinks(io, dir, sub_path, &path_buffer);
         const permissions: ?std.Io.File.Permissions = if (dir.statFile(io, target, .{})) |st|
             st.permissions
         else |err| switch (err) {
@@ -600,12 +600,24 @@ pub const BerylEngine = struct {
 };
 
 /// The file behind `sub_path` when it is a symbolic link, so that a rename
-/// replaces that file and not the link.
-fn resolveLinks(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, buffer: *[std.Io.Dir.max_path_bytes]u8) []const u8 {
-    const st = dir.statFile(io, sub_path, .{ .follow_symlinks = false }) catch return sub_path;
-    if (st.kind != .sym_link) return sub_path;
-    const len = dir.realPathFile(io, sub_path, buffer) catch return sub_path;
-    return buffer[0..len];
+/// replaces that file and not the link. The file need not exist yet.
+fn resolveLinks(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, buffer: *[std.Io.Dir.max_path_bytes]u8) ![]const u8 {
+    var path = sub_path;
+    for (0..40) |_| {
+        const st = dir.statFile(io, path, .{ .follow_symlinks = false }) catch return path;
+        if (st.kind != .sym_link) return path;
+        var link_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const link = link_buffer[0..try dir.readLink(io, path, &link_buffer)];
+        // A relative link starts at the directory that holds it.
+        const parent = if (std.fs.path.isAbsolute(link)) "" else std.fs.path.dirname(path) orelse "";
+        const separator = if (parent.len > 0) "/" else "";
+        if (parent.len + separator.len + link.len > buffer.len) return error.NameTooLong;
+        @memmove(buffer[0..parent.len], parent);
+        @memcpy(buffer[parent.len..][0..separator.len], separator);
+        @memcpy(buffer[parent.len + separator.len ..][0..link.len], link);
+        path = buffer[0 .. parent.len + separator.len + link.len];
+    }
+    return error.SymLinkLoop;
 }
 
 fn syncToDevice(io: std.Io, file: std.Io.File) !void {
@@ -636,7 +648,7 @@ pub const WriteLock = struct {
     /// Waits until no other process holds the lock.
     pub fn acquire(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, db_path: []const u8) !WriteLock {
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const target = resolveLinks(io, dir, db_path, &path_buffer);
+        const target = try resolveLinks(io, dir, db_path, &path_buffer);
         const lock_path = try std.mem.concat(allocator, u8, &.{ target, ".lock" });
         defer allocator.free(lock_path);
         if (std.fs.path.dirname(lock_path)) |parent| try dir.createDirPath(io, parent);
@@ -1025,6 +1037,38 @@ test "saveFile keeps permissions and symbolic links" {
     var again = try BerylEngine.openFile(gpa, io, tmp.dir, "real.wal");
     defer again.deinit();
     try std.testing.expectEqual(@as(usize, 2), try again.count());
+}
+
+test "saving through a link to a file that does not exist yet creates that file" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "links", .default_dir);
+    try tmp.dir.symLink(io, "links/second.wal", "first.wal", .{});
+    try tmp.dir.symLink(io, "../data/real.wal", "links/second.wal", .{});
+
+    var eng = try BerylEngine.openFile(gpa, io, tmp.dir, "first.wal");
+    defer eng.deinit();
+    try eng.put("k", "v");
+    _ = try eng.commit();
+    var lock = try WriteLock.acquire(gpa, io, tmp.dir, "first.wal");
+    defer lock.release(io);
+    try eng.saveFile(io, tmp.dir, "first.wal");
+
+    for ([_][]const u8{ "first.wal", "links/second.wal" }) |link| {
+        try std.testing.expectEqual(.sym_link, (try tmp.dir.statFile(io, link, .{ .follow_symlinks = false })).kind);
+    }
+    try std.testing.expectEqual(.file, (try tmp.dir.statFile(io, "data/real.wal.lock", .{})).kind);
+    var again = try BerylEngine.openFile(gpa, io, tmp.dir, "data/real.wal");
+    defer again.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try again.count());
+
+    try tmp.dir.symLink(io, "b.wal", "a.wal", .{});
+    try tmp.dir.symLink(io, "a.wal", "b.wal", .{});
+    try std.testing.expectError(error.SymLinkLoop, eng.saveFile(io, tmp.dir, "a.wal"));
+    try std.testing.expectEqual(.sym_link, (try tmp.dir.statFile(io, "a.wal", .{ .follow_symlinks = false })).kind);
 }
 
 test "the largest transaction id is an error, not an overflow" {
